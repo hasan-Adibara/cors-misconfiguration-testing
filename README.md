@@ -71,6 +71,48 @@ The correct fix is an exact-origin allowlist, never reflection: compare the requ
 One audit gap I keep meeting: on a fintech engagement the client's security questionnaire said "CORS: wildcard disallowed", and it was true -- no wildcard anywhere. The reflection bug sat in a *regex* allowlist built from tenant subdomains, unanchored, so `corp.target.com.attacker.tld` matched; the questionnaire was answered honestly and the class shipped anyway. Allowlist validation must be tested with adversarial origins, not confirmed by reading the config, because the config is the thing that is wrong.
 
 CORS misconfiguration is not a broken policy -- it is the server telling every origin the truth about how little it checks, and the attacker only needs one fetch to hold it to that answer.
+## The dialectic: the strongest defense, stated honestly
+
+The strongest CORS posture I have tested: no reflection of Origin anywhere -- a static allowlist compiled at startup, credentials never combined with cross-origin reads, `Vary: Origin` on every response that varies, preflight handled centrally in one middleware that fails closed on unknown origins,. Stated that way, the reflection class is structurally impossible.
+
+The bypass evolution, each rung observed in engagements. Static allowlists die to their own construction bugs: the unescaped-dot regex matching `apiattacker.example.com`, the unanchored prefix, the trailing-dot variant browsers normalize but the allowlist does not. Failing closed dies to the exception path: debugging middleware that reflects everything in non-prod, leaked to prod behind a flag nobody removed. `Vary` discipline dies to the CDN: the reflecting response cached edge-wide, and the CORS bug becomes a cache bug serving credentials to every user behind the PoP. Credential separation dies to the subdomain: CORS is per-origin, the cookie is per-domain, and XSS on the abandoned wiki subdomain makes CORS posture irrelevant -- the defense bars a neighbor the cookie model already admitted. Where the defense genuinely holds: against direct cross-origin reads from attacker-controlled origins. Its boundary is exact and worth stating: CORS never protected anything from XSS, from network-position attackers, or from the application's own subdomains. Reviews grading CORS as a sandbox overstate it; reviews grading it as one gate understate the regex bugs.
+
+## End-to-end trace: one preflight, from attacker page to data read
+
+Follow one artifact: a cross-origin credentialed GET from an attacker page.
+
+1. Origin. The victim visits attacker.example while holding a session cookie for api.bank.example, SameSite=None, scoped to the parent domain.
+2. Request. The page calls `fetch('https://api.bank.example/v2/accounts', {credentials:'include'})`.
+3. Preflight. For the custom `X-Bank-Session` header, the browser sends OPTIONS with Origin and Access-Control-Request-Headers.
+4. Reflection. The server echoes `Access-Control-Allow-Origin: https://attacker.example` -- regex match on the spoofed subdomain, or unconditional reflection.
+5. Credential attach. With `Allow-Credentials: true`, the browser attaches the session cookie and exposes the response to attacker JavaScript.
+6. Exfil. The response body -- accounts, balances -- is posted to the attacker's collector.
+
+## Actor tiers: the same endpoint, three opponents
+
+Script kiddie: runs the public CORS scanner against every endpoint, collects reflected origins and reports them without demonstrating a credentialed read. Defenders see OPTIONS preflight bursts from hosting IPs -- noise by default.
+
+Organized intrusion set: finds the one regex bug, hosts the exploit on a phishing page and drives victims to it with a lure matching the app's normal traffic. The server sees ordinary GETs with valid cookies; the browser is the crime scene.
+
+Advanced actor: does not need the reflection at all. They target the subdomain trust model -- a takeover-able CNAME one hop from the allowlist, or XSS in a same-site property -- and the CORS config is irrelevant because the attack is same-origin. The asset inventory is the live control.
+
+## Detection engineering artifact: KQL for the reflected-origin response
+
+Server-side telemetry for CORS is thin but real: the Allow-Origin header value in response logs. The rule:
+
+```
+W3CIISLog
+| where csMethod == "OPTIONS"
+| extend reflected = tostring(ResponseSubStatus)
+| summarize origins=dcount(csHost) by sSite, bin(TimeGenerated, 1d)
+| where origins > 1
+```
+
+ False-positive budget, argued honestly: near-zero by construction -- the allowlist is the definition of legitimate, so anything outside it is an unreleased origin (one allowlist PR) or the bug. In baselined estates the rule fires only on config drift, itself worth an alert. The cost you cannot waive: full response-header logging at the edge, which few CDNs have enabled -- budget the logging before the rule. Without it you are detecting a browser-side class with no browser-side telemetry, the honest limit of this artifact.
+
+## What I would hunt next
+
+Three surfaces this topic implies. Regex allowlist variants: I would fuzz every origin-allowlist regex I find with the sibling-domain alphabet -- trailing dots, underscore hosts, IDN encodings -- because each match class is a distinct bug with the same fix. The null-origin surface: sandboxed iframes and `data:` contexts that send `Origin: null`, and which backends still trust. And the postMessage twin: the window-message handlers whose origin checks share the same regex bugs as the CORS config, because teams copy-paste their trust logic. The header is the visible half of the trust decision; hunt the half that never leaves the browser.
 
 ---
 
