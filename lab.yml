@@ -1,0 +1,25 @@
+# cors-misconfiguration-testing lab -- CORS fixture server, localhost only.
+# Goal: <30 min local lab where the README's two-request probe pattern runs
+# against a server that implements each origin-check style, so the reflection
+# behavior is observable over real HTTP without touching any real target.
+# No cookies, no session, no victim: the fixture returns canned JSON.
+#
+# Recipe: docker compose -f cors-misconfiguration-testing-lab.yml up -d
+# Probes from the host (compare emitted ACAO):
+#   curl -s -D - -o /dev/null localhost:8030/api/reflect -H "Origin: https://evil.attacker.tld"
+#     -> Access-Control-Allow-Origin: https://evil.attacker.tld  (reflected)
+#   curl -s -D - -o /dev/null localhost:8030/api/includes -H "Origin: https://target.com.attacker.tld"
+#     -> reflected: the includes() suffix bug
+#   curl -s -D - -o /dev/null localhost:8030/api/allowlist -H "Origin: https://evil.attacker.tld"
+#     -> no ACAO: the exact allowlist fails closed
+# Teardown: docker compose down --volumes
+
+services:
+  cors-fixture:
+    image: python:3.11-slim
+    working_dir: /app
+    command: sh -c "pip install --quiet flask && python app.py"
+    volumes:
+      - ./cors-misconfiguration-testing-lab-app:/app
+    ports:
+      - "8030:8030"
